@@ -45,7 +45,6 @@ final readonly class OpenAIRecommendationProvider implements RecommendationProvi
         $connectTimeout = $this->configuredPositiveInteger('openai.connect_timeout_seconds');
         $timeout = $this->configuredPositiveInteger('openai.timeout_seconds');
         $maxOutputTokens = $this->configuredPositiveInteger('openai.max_output_tokens');
-        $maxInputBytes = $this->configuredPositiveInteger('max_input_bytes');
 
         try {
             $input = $this->prompt->context($analysis, $programContext);
@@ -53,9 +52,6 @@ final readonly class OpenAIRecommendationProvider implements RecommendationProvi
             throw new AIProviderFailed(AnalysisFailureCode::ProviderRejected);
         }
         $instructions = $this->prompt->instructions();
-        if (strlen($input) + strlen($instructions) > $maxInputBytes) {
-            throw new AIProviderFailed(AnalysisFailureCode::ProviderRejected);
-        }
 
         try {
             $response = $this->http->withToken($apiKey)

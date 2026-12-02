@@ -39,7 +39,6 @@ final readonly class OpenAIAnalysisProvider implements AIProvider
         $connectTimeout = $this->configuredPositiveInteger('openai.connect_timeout_seconds');
         $timeout = $this->configuredPositiveInteger('openai.timeout_seconds');
         $maxOutputTokens = $this->configuredPositiveInteger('openai.max_output_tokens');
-        $maxInputBytes = $this->configuredPositiveInteger('max_input_bytes');
 
         $catalog = $this->facts->catalog($context);
         try {
@@ -51,9 +50,6 @@ final readonly class OpenAIAnalysisProvider implements AIProvider
             throw new AIProviderFailed(AnalysisFailureCode::ProviderRejected);
         }
         $instructions = $this->prompt->instructions();
-        if (strlen($input) + strlen($instructions) > $maxInputBytes) {
-            throw new AIProviderFailed(AnalysisFailureCode::ProviderRejected);
-        }
 
         try {
             $response = $this->http->withToken($apiKey)

@@ -28,7 +28,6 @@ use Tests\Support\WorkoutAnalysis\WorkoutAnalysisFixture as Fixture;
 beforeEach(function (): void {
     Http::preventStrayRequests();
     config()->set('workout-analysis.ai.openai', ['api_key' => 'secret-test-key', 'model' => 'configured-model', 'connect_timeout_seconds' => 5, 'timeout_seconds' => 45, 'max_output_tokens' => 4000]);
-    config()->set('workout-analysis.ai.max_input_bytes', 250000);
 });
 
 $analysis = static fn (): WorkoutAIResult => new WorkoutAIResult(new WorkoutAnalysisId(91), new AnalysisContextSnapshot(
@@ -154,15 +153,32 @@ it('classifies provider failures without exposing secrets or retrying', function
     Http::assertSentCount(1);
 })->with([[429, AnalysisFailureCode::ProviderUnavailable], [503, AnalysisFailureCode::ProviderUnavailable], [401, AnalysisFailureCode::ProviderRejected], [302, AnalysisFailureCode::ProviderRejected]]);
 
-it('sanitizes connection failure and rejects excessive request size before sending', function () use ($analysis, $program): void {
+it('sanitizes connection failure', function () use ($analysis, $program): void {
     Http::fake(['https://api.openai.com/v1/responses' => Http::failedConnection('secret-network-detail')]);
     expect(fn () => app(OpenAIRecommendationProvider::class)->generate($analysis(), $program()))
         ->toThrow(new AIProviderFailed(AnalysisFailureCode::ProviderUnavailable));
-    config()->set('workout-analysis.ai.max_input_bytes', 10);
-    Http::fake();
-    expect(fn () => app(OpenAIRecommendationProvider::class)->generate($analysis(), $program()))
-        ->toThrow(new AIProviderFailed(AnalysisFailureCode::ProviderRejected));
-    Http::assertNothingSent();
+});
+
+it('sends recommendation context larger than 250 KB without truncating it', function () use ($analysis, $program, $response): void {
+    $history = str_repeat('Предыдущая тренировка выполнена по плану. ', 10000);
+    $savedAnalysis = new WorkoutAIResult(new WorkoutAnalysisId(91), $analysis()->context,
+        'План выполнен.', $history, 'conclusion-model', 'conclusion-response', 1, 1);
+    Http::fake(['https://api.openai.com/v1/responses' => Http::response($response(['proposals' => [], 'no_change_reason' => 'Сохранить план.']))]);
+
+    $batch = app(OpenAIRecommendationProvider::class)->generate($savedAnalysis, $program());
+
+    expect($batch->noChangeReason)->toBe('Сохранить план.');
+    Http::assertSent(function (Request $request) use ($history): bool {
+        $content = data_get($request->data(), 'input.0.content');
+        if (! is_string($content)) {
+            throw new LogicException('Missing request context.');
+        }
+        expect(strlen($content))->toBeGreaterThan(250000);
+        expect(data_get(json_decode($content, true, flags: JSON_THROW_ON_ERROR), 'conclusion.history'))->toBe($history);
+
+        return true;
+    });
+    Http::assertSentCount(1);
 });
 
 it('classifies refusal incomplete and malformed envelopes', function (string $case, AnalysisFailureCode $failure) use ($analysis, $program, $response): void {

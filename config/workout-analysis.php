@@ -16,7 +16,6 @@ return [
         'processing_timeout_seconds' => 120,
         'pending_recovery_delay_seconds' => 60,
         'retry_delays_seconds' => [5, 30],
-        'max_input_bytes' => 250000,
         'openai' => [
             'api_key' => env('OPENAI_API_KEY'),
             'model' => env('WORKOUT_ANALYSIS_AI_MODEL', 'gpt-5.4-mini'),

@@ -25,7 +25,6 @@ use Tests\Support\WorkoutAnalysis\WorkoutAnalysisFixture;
 beforeEach(function (): void {
     Http::preventStrayRequests();
     config()->set('workout-analysis.ai.openai', ['api_key' => 'secret-test-key', 'model' => 'configured-model', 'connect_timeout_seconds' => 5, 'timeout_seconds' => 45, 'max_output_tokens' => 4000]);
-    config()->set('workout-analysis.ai.max_input_bytes', 250000);
 });
 
 $context = static fn (): AnalysisContextSnapshot => new AnalysisContextSnapshot(
@@ -170,7 +169,7 @@ it('classifies connection failures without exposing the original exception', fun
     })->toThrow(new AIProviderFailed(AnalysisFailureCode::ProviderUnavailable));
 });
 
-it('makes no request for invalid configuration or excessive context', function (string $key, mixed $value) use ($context): void {
+it('makes no request for invalid configuration', function (string $key, mixed $value) use ($context): void {
     config()->set($key, $value);
     Http::fake(['https://api.openai.com/v1/responses' => Http::response()]);
 
@@ -181,8 +180,43 @@ it('makes no request for invalid configuration or excessive context', function (
     'missing key' => ['workout-analysis.ai.openai.api_key', null],
     'blank model' => ['workout-analysis.ai.openai.model', ' '],
     'invalid timeout' => ['workout-analysis.ai.openai.timeout_seconds', 0],
-    'oversized context' => ['workout-analysis.ai.max_input_bytes', 10],
 ]);
+
+it('sends analysis context larger than 250 KB with the complete workout history', function () use ($response): void {
+    $exercises = [];
+    foreach (range(1, 40) as $position) {
+        $exercises[] = WorkoutAnalysisFixture::exercise(id: $position, position: $position,
+            planned: array_fill(0, 5, [10, 50000]), actual: array_fill(0, 5, [10, 50000]));
+    }
+    $snapshot = WorkoutAnalysisFixture::workout(...$exercises);
+    $calculator = new WorkoutDeviationCalculator;
+    $history = [];
+    foreach (range(31, 50) as $sessionId) {
+        $history[] = new WorkoutHistoryEntry($calculator->calculate(new CompletedWorkoutSnapshot(
+            new WorkoutSessionId($sessionId), $snapshot->userId, $snapshot->trainingProgramId, $snapshot->programName,
+            new DateTimeImmutable('2026-09-14T12:00:00Z'), $snapshot->exercises,
+        )));
+    }
+    $context = new AnalysisContextSnapshot($calculator->calculate($snapshot), new WorkoutHistoryWindow(20, ...$history),
+        new WorkoutHistoryWindow, new DateTimeImmutable('2026-09-15T12:01:00Z'));
+    Http::fake(['https://api.openai.com/v1/responses' => Http::response($response())]);
+
+    $result = app(OpenAIAnalysisProvider::class)->analyze(new WorkoutAnalysisId(91), $context);
+
+    expect($result->responseId)->toBe('resp_test');
+    Http::assertSent(function (Request $request): bool {
+        $content = data_get($request->data(), 'input.0.content');
+        if (! is_string($content)) {
+            throw new LogicException('Missing request context.');
+        }
+        expect(strlen($content))->toBeGreaterThan(250000);
+        $input = json_decode($content, true, flags: JSON_THROW_ON_ERROR);
+        expect(data_get($input, 'facts.history'))->toHaveKeys(['history:31:exercise:1', 'history:50:exercise:40']);
+
+        return true;
+    });
+    Http::assertSentCount(1);
+});
 
 it('rejects refused incomplete or malformed envelopes', function (Closure $modify, AnalysisFailureCode $expected) use ($context, $response): void {
     $payload = $modify($response());
