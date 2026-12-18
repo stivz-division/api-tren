@@ -23,6 +23,7 @@ use App\WorkoutAnalysis\Infrastructure\Integrations\OpenAI\OpenAIRecommendationP
 use App\WorkoutAnalysis\Infrastructure\Persistence\Eloquent\Mappers\AnalysisPayload;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Tests\Support\WorkoutAnalysis\WorkoutAnalysisFixture as Fixture;
 
 beforeEach(function (): void {
@@ -56,6 +57,11 @@ it('requests separate structured recommendations from the saved conclusion and c
         expect($request['store'])->toBeFalse();
         expect(data_get($request->data(), 'text.format.name'))->toBe('workout_recommendations');
         expect(data_get($request->data(), 'text.format.strict'))->toBeTrue();
+        $sets = data_get($request->data(), 'text.format.schema.properties.proposals.items.properties.proposed_sets');
+        expect(data_get($sets, 'minItems'))->toBe(1);
+        expect(data_get($sets, 'items.properties.position.minimum'))->toBe(1);
+        expect(data_get($sets, 'items.properties.repetitions.minimum'))->toBe(1);
+        expect(data_get($sets, 'items.properties.working_weight_grams.minimum'))->toBe(0);
         $content = data_get($request->data(), 'input.0.content');
         if (! is_string($content)) {
             throw new LogicException('Missing request context.');
@@ -77,6 +83,64 @@ it('preserves an explicit reason for no recommendations', function () use ($anal
     Http::assertSentCount(1);
 });
 
+it('restricts evidence to session and exercise pairs in the frozen current workout and both history windows', function () use ($program, $response): void {
+    $context = new AnalysisContextSnapshot(
+        Fixture::result(),
+        new WorkoutHistoryWindow(2, new WorkoutHistoryEntry(Fixture::result(sessionId: 50, completedAt: '2026-09-14T12:00:00Z', exercise: Fixture::exercise(id: 20)))),
+        new WorkoutHistoryWindow(2, new WorkoutHistoryEntry(Fixture::result(sessionId: 49, programId: 12, completedAt: '2026-09-13T12:00:00Z', exercise: Fixture::exercise(id: 30)))),
+        new DateTimeImmutable('2026-09-15T12:01:00Z'),
+    );
+    $analysis = new WorkoutAIResult(new WorkoutAnalysisId(91), $context, 'Текущая тренировка.', 'История.', 'model', 'response', 1, 1);
+    Http::fake(['https://api.openai.com/v1/responses' => Http::response($response(['proposals' => [], 'no_change_reason' => 'Сохранить план.']))]);
+
+    app(OpenAIRecommendationProvider::class)->generate($analysis, $program());
+
+    Http::assertSent(function (Request $request): bool {
+        $evidence = data_get($request->data(), 'text.format.schema.properties.proposals.items.properties.evidence');
+        expect(data_get($evidence, 'minItems'))->toBe(1);
+        $variants = AnalysisPayload::list(data_get($evidence, 'items.anyOf'));
+        expect($variants)->toHaveCount(3);
+        foreach ([[51, [null, 10]], [50, [null, 20]], [49, [null, 30]]] as $index => [$sessionId, $exerciseIds]) {
+            expect(data_get($variants[$index], 'properties.workout_session_id'))->toBe(['type' => 'integer', 'enum' => [$sessionId]]);
+            expect(data_get($variants[$index], 'properties.exercise_id'))->toBe(['type' => ['integer', 'null'], 'enum' => $exerciseIds]);
+            expect(data_get($variants[$index], 'required'))->toBe(['workout_session_id', 'exercise_id']);
+            expect(data_get($variants[$index], 'additionalProperties'))->toBeFalse();
+        }
+
+        return true;
+    });
+    Http::assertSentCount(1);
+});
+
+it('reports the rejected validation stage without logging provider content', function (string $stage) use ($analysis, $program, $proposal, $response): void {
+    $item = $proposal();
+    $item['rationale'] = 'secret-provider-rationale';
+    if ($stage === 'evidence') {
+        $item['evidence'][0]['workout_session_id'] = 999;
+    } elseif ($stage === 'proposal') {
+        $item['proposed_sets'][0]['position'] = 2;
+    }
+    $payload = $response(['proposals' => $stage === 'batch' ? [] : [$item], 'no_change_reason' => null]);
+    if ($stage === 'envelope') {
+        $payload['output'] = [];
+    } elseif ($stage === 'payload') {
+        $payload['output'][0]['content'][0]['text'] = '{"proposals":[]}';
+    }
+    $logger = Log::spy();
+    Http::fake(['https://api.openai.com/v1/responses' => Http::response($payload)]);
+
+    expect(fn () => app(OpenAIRecommendationProvider::class)->generate($analysis(), $program()))
+        ->toThrow(new AIProviderFailed(AnalysisFailureCode::InvalidAIResponse));
+
+    $logger->shouldHaveReceived('warning')->once()->with('Rejected invalid workout recommendation response.', [
+        'analysis_id' => 91,
+        'validation_stage' => $stage,
+        'prompt_version' => 4,
+        'schema_version' => 2,
+    ]);
+    Http::assertSentCount(1);
+})->with(['envelope', 'payload', 'proposal', 'evidence', 'batch']);
+
 it('sends server allowed change types for the first workout and preserves the frozen program', function (string $performance, array $allowed) use ($program, $response): void {
     $exercise = Fixture::exercise(actual: $performance === 'skipped' ? [] : [[$performance === 'success' ? 12 : 8, 50000]],
         status: $performance === 'skipped' ? ExerciseCompletionStatus::Skipped : ExerciseCompletionStatus::Completed);
@@ -92,7 +156,7 @@ it('sends server allowed change types for the first workout and preserves the fr
 
     $batch = app(OpenAIRecommendationProvider::class)->generate($analysis, $context);
 
-    expect($batch->promptVersion)->toBe(3);
+    expect($batch->promptVersion)->toBe(4);
     expect($context['exercises'][0])->not->toHaveKey('allowed_change_types');
     Http::assertSent(function (Request $request) use ($allowed): bool {
         $content = data_get($request->data(), 'input.0.content');
@@ -242,6 +306,13 @@ it('removes excluded source loads from both saved snapshots and program payload 
         expect(data_get($input, 'program.exercises.0.sets'))->toBe([]);
         expect(data_get($input, 'program.exercises.0.allowed_change_types'))->toBe([]);
         expect(data_get($input, 'program.exercises.1.allowed_change_types'))->toBe(['progression', 'replacement']);
+        $evidenceVariants = AnalysisPayload::list(data_get($request->data(), 'text.format.schema.properties.proposals.items.properties.evidence.items.anyOf'));
+        expect($evidenceVariants)->toHaveCount(2);
+        expect(data_get($evidenceVariants[0], 'properties.workout_session_id.enum'))->toBe([51]);
+        expect(data_get($evidenceVariants[1], 'properties.workout_session_id.enum'))->toBe([50]);
+        foreach ($evidenceVariants as $variant) {
+            expect(data_get($variant, 'properties.exercise_id.enum'))->toBe([null, 20]);
+        }
         expect(array_column(AnalysisPayload::list(data_get($input, 'program.catalog')), 'id'))->toContain(11);
         expect(array_column(AnalysisPayload::list(data_get($input, 'analysis_context.current_workout.snapshot.exercises')), 'exercise_id'))->toBe([20]);
         expect(array_column(AnalysisPayload::list(data_get($input, 'analysis_context.same_program.entries.0.snapshot.exercises')), 'exercise_id'))->toBe([20]);

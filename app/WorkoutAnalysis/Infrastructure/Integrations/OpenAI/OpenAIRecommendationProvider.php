@@ -21,6 +21,7 @@ use App\WorkoutAnalysis\Domain\ValueObjects\WorkoutSetSnapshot;
 use Illuminate\Contracts\Config\Repository;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory;
+use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use JsonException;
 use stdClass;
@@ -29,7 +30,7 @@ use UnexpectedValueException;
 /** @phpstan-import-type RecommendationProgramContext from RecommendationProvider */
 final readonly class OpenAIRecommendationProvider implements RecommendationProvider
 {
-    public const int SCHEMA_VERSION = 1;
+    public const int SCHEMA_VERSION = 2;
 
     public function __construct(
         private Factory $http,
@@ -69,7 +70,7 @@ final readonly class OpenAIRecommendationProvider implements RecommendationProvi
                         'type' => 'json_schema',
                         'name' => 'workout_recommendations',
                         'strict' => true,
-                        'schema' => $this->schema(),
+                        'schema' => $this->schema($analysis),
                     ]],
                 ]);
         } catch (ConnectionException) {
@@ -83,6 +84,7 @@ final readonly class OpenAIRecommendationProvider implements RecommendationProvi
             throw new AIProviderFailed(AnalysisFailureCode::ProviderRejected);
         }
 
+        $validationStage = 'envelope';
         try {
             $envelope = json_decode($response->body(), flags: JSON_THROW_ON_ERROR);
             $data = $this->object($envelope);
@@ -116,10 +118,12 @@ final readonly class OpenAIRecommendationProvider implements RecommendationProvi
             if (($data->status ?? null) !== 'completed' || count($texts) !== 1) {
                 throw new UnexpectedValueException;
             }
+            $validationStage = 'payload';
             $result = $this->object(json_decode($texts[0], flags: JSON_THROW_ON_ERROR));
             $this->requireKeys($result, ['proposals', 'no_change_reason']);
             $proposals = [];
             foreach ($this->list($result->proposals) as $item) {
+                $validationStage = 'proposal';
                 $proposal = $this->object($item);
                 $this->requireKeys($proposal, ['exercise_id', 'change_type', 'replacement_exercise_id', 'proposed_sets', 'rationale', 'evidence']);
                 $sets = [];
@@ -141,16 +145,25 @@ final readonly class OpenAIRecommendationProvider implements RecommendationProvi
                     $this->nonblankString($proposal->change_type),
                     $proposal->replacement_exercise_id === null ? null : $this->integer($proposal->replacement_exercise_id),
                     new SetSnapshotCollection(...$sets), $this->nonblankString($proposal->rationale), ...$evidence);
+                $validationStage = 'evidence';
                 if (! (new RecommendationAdmissionPolicy)->validEvidence($proposals[array_key_last($proposals)], $analysis)) {
                     throw new UnexpectedValueException;
                 }
             }
+
+            $validationStage = 'batch';
 
             return new RecommendationBatch($proposals,
                 $result->no_change_reason === null ? null : $this->nonblankString($result->no_change_reason), [],
                 $this->nonblankString($data->model ?? null), $this->nonblankString($data->id ?? null),
                 WorkoutRecommendationPrompt::VERSION, self::SCHEMA_VERSION);
         } catch (JsonException|UnexpectedValueException|InvalidArgumentException|InvalidAnalysisContext) {
+            Log::warning('Rejected invalid workout recommendation response.', [
+                'analysis_id' => $analysis->conclusion->analysisId->value,
+                'validation_stage' => $validationStage,
+                'prompt_version' => WorkoutRecommendationPrompt::VERSION,
+                'schema_version' => self::SCHEMA_VERSION,
+            ]);
             throw new AIProviderFailed(AnalysisFailureCode::InvalidAIResponse);
         }
     }
@@ -175,26 +188,39 @@ final readonly class OpenAIRecommendationProvider implements RecommendationProvi
     }
 
     /** @return array<string, mixed> */
-    private function schema(): array
+    private function schema(WorkoutAIResult $analysis): array
     {
         $set = $this->objectSchema([
-            'position' => ['type' => 'integer'],
-            'repetitions' => ['type' => 'integer'],
-            'working_weight_grams' => ['type' => 'integer'],
+            'position' => ['type' => 'integer', 'minimum' => 1],
+            'repetitions' => ['type' => 'integer', 'minimum' => 1],
+            'working_weight_grams' => ['type' => 'integer', 'minimum' => 0],
         ]);
-        $evidence = $this->objectSchema([
-            'workout_session_id' => ['type' => 'integer'],
-            'exercise_id' => ['type' => ['integer', 'null']],
-        ]);
+        $snapshots = [$analysis->context->currentWorkout->snapshot];
+        foreach ([$analysis->context->sameProgram, $analysis->context->otherPrograms] as $window) {
+            foreach ($window as $entry) {
+                $snapshots[] = $entry->deviations->snapshot;
+            }
+        }
+        $evidenceVariants = [];
+        foreach ($snapshots as $snapshot) {
+            $exerciseIds = [null];
+            foreach ($snapshot->exercises as $exercise) {
+                $exerciseIds[] = $exercise->exerciseId->value;
+            }
+            $evidenceVariants[] = $this->objectSchema([
+                'workout_session_id' => ['type' => 'integer', 'enum' => [$snapshot->workoutSessionId->value]],
+                'exercise_id' => ['type' => ['integer', 'null'], 'enum' => $exerciseIds],
+            ]);
+        }
 
         return $this->objectSchema([
             'proposals' => ['type' => 'array', 'items' => $this->objectSchema([
                 'exercise_id' => ['type' => 'integer'],
                 'change_type' => ['type' => 'string', 'enum' => ['progression', 'adjustment', 'replacement']],
                 'replacement_exercise_id' => ['type' => ['integer', 'null']],
-                'proposed_sets' => ['type' => 'array', 'items' => $set],
+                'proposed_sets' => ['type' => 'array', 'minItems' => 1, 'items' => $set],
                 'rationale' => ['type' => 'string'],
-                'evidence' => ['type' => 'array', 'items' => $evidence],
+                'evidence' => ['type' => 'array', 'minItems' => 1, 'items' => ['anyOf' => $evidenceVariants]],
             ])],
             'no_change_reason' => ['type' => ['string', 'null']],
         ]);
